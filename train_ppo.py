@@ -9,6 +9,7 @@ Usage:
 import argparse
 import os
 from collections import deque
+import matplotlib.pyplot as plt
 
 import numpy as np
 import torch
@@ -17,7 +18,8 @@ import torch.nn.functional as F
 import torch.optim as optim
 import gymnasium
 
-from agent.env import TetrisEnv
+from agent.env import (TetrisEnv, SCORE_SCALE, LEVEL_BONUS, GAME_OVER_PEN,
+                       SURVIVAL_BONUS, HOLE_PEN, HEIGHT_PEN, BUMP_PEN)
 from agent.mind import ActorCritic, ActorCriticCNN, OBS_DIM, N_ACTIONS
 
 # ---------------------------------------------------------------------------
@@ -93,17 +95,21 @@ class PPOBuffer:
 # Training loop
 # ---------------------------------------------------------------------------
 
-def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_envs: int):
+def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_envs: int,
+          reward_kwargs: dict):
     os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}  |  arch={arch}  n_envs={n_envs}  obs_dim={OBS_DIM}")
+    print(f"Reward: {reward_kwargs}")
 
     model = (ActorCriticCNN() if arch == "cnn" else ActorCritic(OBS_DIM, N_ACTIONS)).to(device)
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
     optimizer = optim.Adam(model.parameters(), lr=LR)
     buffer    = PPOBuffer(N_STEPS, n_envs, OBS_DIM)
 
-    envs = gymnasium.vector.SyncVectorEnv([lambda: TetrisEnv() for _ in range(n_envs)])
+    envs = gymnasium.vector.SyncVectorEnv(
+        [lambda: TetrisEnv(**reward_kwargs) for _ in range(n_envs)]
+    )
 
     steps_done = 0
     if resume and os.path.exists(checkpoint_path):
@@ -115,12 +121,19 @@ def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_env
     obs, _    = envs.reset()                      # (n_envs, obs_dim)
     dones     = np.zeros(n_envs, dtype=np.float32)
     ep_rets   = np.zeros(n_envs, dtype=np.float32)
-    ep_history = deque(maxlen=100)
+    ep_history       = deque(maxlen=100)
+    ep_score_history = deque(maxlen=100)
     next_log  = steps_done + LOG_EVERY
     next_save = steps_done + SAVE_EVERY
 
-    print(f"\n{'Steps':>10} | {'Episodes':>9} | {'Mean Ret':>10} | {'Max Ret':>10}")
-    print("-" * 48)
+    all_mean_rets   = []
+    all_max_rets    = []
+    all_mean_scores = []
+    all_max_scores  = []
+    all_log_steps   = []
+
+    print(f"\n{'Steps':>10} | {'Episodes':>9} | {'Mean Ret':>10} | {'Max Ret':>10} | {'Mean Score':>11} | {'Max Score':>10}")
+    print("-" * 72)
 
     while steps_done < total_steps:
 
@@ -146,6 +159,7 @@ def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_env
                 if d:
                     ep_history.append(ep_rets[i])
                     ep_rets[i] = 0.0
+                    ep_score_history.append(envs.envs[i].last_episode_score)
 
         # bootstrap final values
         obs_t = torch.tensor(obs, dtype=torch.float32, device=device)
@@ -180,19 +194,61 @@ def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_env
 
         # ── logging ──────────────────────────────────────────────────────
         if steps_done >= next_log and ep_history:
+            mean_ret   = np.mean(ep_history)
+            max_ret    = np.max(ep_history)
+            mean_score = np.mean(ep_score_history) if ep_score_history else float("nan")
+            max_score  = np.max(ep_score_history)  if ep_score_history else float("nan")
             print(f"{steps_done:>10} | {len(ep_history):>9} | "
-                  f"{np.mean(ep_history):>10.2f} | {np.max(ep_history):>10.2f}")
+                  f"{mean_ret:>10.2f} | {max_ret:>10.2f} | "
+                  f"{mean_score:>11.0f} | {max_score:>10.0f}")
+            all_log_steps.append(steps_done)
+            all_mean_rets.append(mean_ret)
+            all_max_rets.append(max_ret)
+            all_mean_scores.append(mean_score)
+            all_max_scores.append(max_score)
             next_log = steps_done + LOG_EVERY
 
         # ── checkpoint ───────────────────────────────────────────────────
         if steps_done >= next_save:
             torch.save({"model": model.state_dict(), "step": steps_done, "arch": arch},
                        checkpoint_path)
+            stats_path = checkpoint_path.replace(".pt", "_stats.npy")
+            np.save(stats_path, {
+                "steps":       np.array(all_log_steps),
+                "mean_ret":    np.array(all_mean_rets),
+                "max_ret":     np.array(all_max_rets),
+                "mean_score":  np.array(all_mean_scores),
+                "max_score":   np.array(all_max_scores),
+            })
             print(f"  -> checkpoint saved ({steps_done} steps)")
             next_save = steps_done + SAVE_EVERY
 
     torch.save({"model": model.state_dict(), "step": steps_done, "arch": arch}, checkpoint_path)
+    stats_path = checkpoint_path.replace(".pt", "_stats.npy")
+    np.save(stats_path, {
+        "steps":       np.array(all_log_steps),
+        "mean_ret":    np.array(all_mean_rets),
+        "max_ret":     np.array(all_max_rets),
+        "mean_score":  np.array(all_mean_scores),
+        "max_score":   np.array(all_max_scores),
+    })
     print(f"\nDone. Final model saved to {checkpoint_path}")
+    print(f"Stats saved to {stats_path}")
+
+    if all_log_steps:
+        steps = np.array(all_log_steps)
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.plot(steps, all_mean_scores, label="Mean score")
+        ax.plot(steps, all_max_scores,  label="Max score")
+        ax.set_xlabel("Steps")
+        ax.set_ylabel("Score")
+        ax.set_title("Score vs Training Steps")
+        ax.legend()
+        ax.grid(True)
+        fig.tight_layout()
+        plot_path = checkpoint_path.replace(".pt", "_scores.png")
+        fig.savefig(plot_path)
+        print(f"Plot saved to {plot_path}")
     envs.close()
 
 
@@ -202,10 +258,28 @@ def train(total_steps: int, checkpoint_path: str, resume: bool, arch: str, n_env
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--steps",      type=int,  default=1_000_000)
-    parser.add_argument("--n_envs",     type=int,  default=8)
-    parser.add_argument("--checkpoint", type=str,  default="checkpoints/ppo.pt")
-    parser.add_argument("--resume",     action="store_true")
-    parser.add_argument("--arch",       type=str,  default="cnn", choices=["cnn", "mlp"])
+    parser.add_argument("--steps",          type=int,   default=1_000_000)
+    parser.add_argument("--n_envs",         type=int,   default=12)
+    parser.add_argument("--checkpoint",     type=str,   default="checkpoints/ppo.pt")
+    parser.add_argument("--resume",         action="store_true")
+    parser.add_argument("--arch",           type=str,   default="mlp", choices=["cnn", "mlp"])
+    # Reward weights
+    parser.add_argument("--score_scale",    type=float, default=SCORE_SCALE)
+    parser.add_argument("--level_bonus",    type=float, default=LEVEL_BONUS)
+    parser.add_argument("--game_over_pen",  type=float, default=GAME_OVER_PEN)
+    parser.add_argument("--survival_bonus", type=float, default=SURVIVAL_BONUS)
+    parser.add_argument("--hole_pen",       type=float, default=HOLE_PEN)
+    parser.add_argument("--height_pen",     type=float, default=HEIGHT_PEN)
+    parser.add_argument("--bump_pen",       type=float, default=BUMP_PEN)
     args = parser.parse_args()
-    train(args.steps, args.checkpoint, args.resume, args.arch, args.n_envs)
+
+    reward_kwargs = dict(
+        score_scale    = args.score_scale,
+        level_bonus    = args.level_bonus,
+        game_over_pen  = args.game_over_pen,
+        survival_bonus = args.survival_bonus,
+        hole_pen       = args.hole_pen,
+        height_pen     = args.height_pen,
+        bump_pen       = args.bump_pen,
+    )
+    train(args.steps, args.checkpoint, args.resume, args.arch, args.n_envs, reward_kwargs)

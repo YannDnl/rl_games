@@ -7,16 +7,14 @@ from tetris.constants import BOARD_WIDTH, BOARD_HEIGHT
 from agent.mind import GameState, N_ACTIONS, OBS_DIM, decode_action, state_to_obs
 
 
-# Reward shaping weights
-SCORE_SCALE    = 0.2    # raw score delta multiplier
+# Reward shaping defaults
+SCORE_SCALE    = 0.1    # raw score delta multiplier
 LEVEL_BONUS    = 0.0    # reward per level gained
-GAME_OVER_PEN  = -50    # penalty on death
+GAME_OVER_PEN  = 0      # penalty on death
 SURVIVAL_BONUS = 0.1    # reward per piece placed
-
-# Shaping — applied at every piece placement
-HOLE_PEN       = -0.2   # penalty per new hole created
+HOLE_PEN       = -0.0   # penalty per new hole created
 HEIGHT_PEN     = -0.0   # penalty per unit of aggregate height increase
-BUMP_PEN       = -0.8   # penalty per unit of bumpiness increase
+BUMP_PEN       = -0.0   # penalty per unit of bumpiness increase
 
 
 class TetrisEnv(gym.Env):
@@ -24,14 +22,30 @@ class TetrisEnv(gym.Env):
 
     metadata = {"render_modes": []}
 
-    def __init__(self):
+    def __init__(self,
+                 score_scale=SCORE_SCALE,
+                 level_bonus=LEVEL_BONUS,
+                 game_over_pen=GAME_OVER_PEN,
+                 survival_bonus=SURVIVAL_BONUS,
+                 hole_pen=HOLE_PEN,
+                 height_pen=HEIGHT_PEN,
+                 bump_pen=BUMP_PEN):
         super().__init__()
+        self.score_scale    = score_scale
+        self.level_bonus    = level_bonus
+        self.game_over_pen  = game_over_pen
+        self.survival_bonus = survival_bonus
+        self.hole_pen       = hole_pen
+        self.height_pen     = height_pen
+        self.bump_pen       = bump_pen
+
         self.observation_space = spaces.Box(
             low=0.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32
         )
         self.action_space = spaces.Discrete(N_ACTIONS)
         self.game = Game()
         self._prev_holes, self._prev_height, self._prev_bump = self._board_stats()
+        self.last_episode_score = 0  # survives auto-reset, readable from training loop
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
@@ -64,6 +78,8 @@ class TetrisEnv(gym.Env):
         self.game.update()
 
         terminated = self.game.game_over
+        if terminated:
+            self.last_episode_score = self.game.score
         reward = self._reward(prev_score, prev_level, terminated)
         obs = state_to_obs(self._state())
         return obs, reward, terminated, False, {}
@@ -99,15 +115,15 @@ class TetrisEnv(gym.Env):
     # ------------------------------------------------------------------
 
     def _reward(self, prev_score: int, prev_level: int, terminated: bool) -> float:
-        reward = (self.game.score - prev_score) * SCORE_SCALE
-        reward += (self.game.level - prev_level) * LEVEL_BONUS
-        reward += GAME_OVER_PEN if terminated else 0.0
-        reward += SURVIVAL_BONUS
+        reward = (self.game.score - prev_score) * self.score_scale
+        reward += (self.game.level - prev_level) * self.level_bonus
+        reward += self.game_over_pen if terminated else 0.0
+        reward += self.survival_bonus
 
         holes, height, bump = self._board_stats()
-        reward += (holes  - self._prev_holes)  * HOLE_PEN
-        reward += (height - self._prev_height) * HEIGHT_PEN
-        reward += (bump   - self._prev_bump)   * BUMP_PEN
+        reward += (holes  - self._prev_holes)  * self.hole_pen
+        reward += (height - self._prev_height) * self.height_pen
+        reward += (bump   - self._prev_bump)   * self.bump_pen
         self._prev_holes, self._prev_height, self._prev_bump = holes, height, bump
 
         return reward
